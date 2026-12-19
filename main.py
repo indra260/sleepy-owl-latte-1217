@@ -1,240 +1,342 @@
-"""Brewed to perfection: a sleepy owl barista's first latte art.
+#!/usr/bin/env python3
+"""A tiny sleepy owl barista pours her first latte; the foam heart lands crooked.
 
-Draws one 1024x1024 PNG to /output/entry.png with a hand-written
-stdlib PNG encoder: a tiny ruffled owl in a teal cafe apron, one
-eye half-shut, pouring steamed milk from a steel pitcher into a
-big ceramic mug whose foam heart is hilariously crooked.
-Deterministic, standard library only.
+Pure-stdlib deterministic renderer: shapes are rasterised at 2x and box-
+downsampled to a 1024x1024 PNG written to /output/entry.png.
 """
-import binascii
 import math
 import os
 import struct
 import zlib
 
-W = H = 1024
-WALL = (250, 228, 196)
-WALL2 = (244, 205, 164)
-BROWN = (146, 96, 58)
-DARKB = (96, 58, 34)
-CREAM = (255, 244, 220)
-TEAL = (38, 140, 140)
-TEALD = (26, 104, 108)
-ORANGE = (240, 138, 44)
-PINK = (246, 170, 150)
-COFFEE = (94, 52, 28)
-STEEL = (176, 188, 198)
-STEELD = (120, 134, 146)
-INK = (46, 30, 20)
-
+S = 2                      # supersample factor
+W = H = 1024 * S
 px = bytearray(W * H * 3)
 
 
-def put(x, y, c):
+def C(hexs):
+    return tuple(int(hexs[i:i + 2], 16) for i in (0, 2, 4))
+
+
+# palette: warm morning cafe, teal accents against caramel browns
+WALL   = C("f6e3c2")
+WALL_D = C("eed3a8")
+WOOD   = C("9a5b33")
+WOOD_D = C("7c4525")
+CREAM  = C("fff6e6")
+TEAL   = C("1f7a72")
+TEAL_D = C("155e58")
+TEAL_L = C("3a9a90")
+BROWN  = C("8a5a3b")
+BROWN_D = C("6e452b")
+BELLY  = C("f3ddba")
+COFFEE = C("6b3a22")
+COFFEE_L = C("8a5230")
+FOAM   = C("fff3da")
+STEEL  = C("c9d2d6")
+STEEL_D = C("93a3ab")
+PINK   = C("f2a18e")
+INK    = C("3a2a20")
+SUN    = C("ffcf6e")
+SKY    = C("bfe3e0")
+
+
+def put(x, y, col):
     if 0 <= x < W and 0 <= y < H:
         i = (y * W + x) * 3
-        px[i:i + 3] = bytes(c)
+        px[i:i + 3] = bytes(col)
 
 
-def rect(x0, y0, x1, y1, c):
+def rect(x0, y0, x1, y1, col):
+    x0, y0, x1, y1 = [int(v * S) for v in (x0, y0, x1, y1)]
+    row = bytes(col) * max(0, x1 - x0)
     for y in range(max(0, y0), min(H, y1)):
-        for x in range(max(0, x0), min(W, x1)):
-            put(x, y, c)
+        i = (y * W + max(0, x0)) * 3
+        px[i:i + len(row)] = row
 
 
-def circle(cx, cy, r, c):
-    for y in range(cy - r, cy + r + 1):
-        for x in range(cx - r, cx + r + 1):
-            if (x - cx) ** 2 + (y - cy) ** 2 <= r * r:
-                put(x, y, c)
-
-
-def ellipse(cx, cy, rx, ry, c):
-    for y in range(cy - ry, cy + ry + 1):
-        for x in range(cx - rx, cx + rx + 1):
-            if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1:
-                put(x, y, c)
-
-
-def poly(points, c):
-    ys = [p[1] for p in points]
-    for y in range(min(ys), max(ys) + 1):
-        xs = []
-        for i in range(len(points)):
-            x0, y0 = points[i]
-            x1, y1 = points[(i + 1) % len(points)]
-            if y0 == y1:
+def ellipse(cx, cy, rx, ry, col, clip=None):
+    cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
+    for y in range(int(cy - ry), int(cy + ry) + 1):
+        t = (y - cy) / ry
+        if abs(t) > 1:
+            continue
+        dx = rx * math.sqrt(1 - t * t)
+        for x in range(int(cx - dx), int(cx + dx) + 1):
+            if clip and not clip(x / S, y / S):
                 continue
-            if min(y0, y1) <= y < max(y0, y1):
-                xs.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
-        xs.sort()
-        for i in range(0, len(xs) - 1, 2):
-            rect(round(xs[i]), y, round(xs[i + 1]) + 1, y + 1, c)
+            put(x, y, col)
 
 
-def line(x0, y0, x1, y1, thick, c):
-    steps = max(abs(x1 - x0), abs(y1 - y0), 1)
-    for s in range(steps + 1):
-        x = round(x0 + (x1 - x0) * s / steps)
-        y = round(y0 + (y1 - y0) * s / steps)
-        circle(x, y, thick // 2, c)
+def ring(cx, cy, rx, ry, thick, col, a0=0.0, a1=360.0):
+    steps = 720
+    for i in range(steps + 1):
+        a = math.radians(a0 + (a1 - a0) * i / steps)
+        ellipse(cx + rx * math.cos(a), cy + ry * math.sin(a),
+                thick, thick, col)
 
 
-def arc(cx, cy, r, a0, a1, thick, c):
-    steps = 90
-    for s in range(steps + 1):
-        a = math.radians(a0 + (a1 - a0) * s / steps)
-        circle(round(cx + r * math.cos(a)), round(cy + r * math.sin(a)),
-               thick // 2, c)
+def poly(points, col, clip=None):
+    pts = [(x * S, y * S) for x, y in points]
+    ys = [p[1] for p in pts]
+    for y in range(int(min(ys)), int(max(ys)) + 1):
+        nodes = []
+        for (x1, y1), (x2, y2) in zip(pts, pts[1:] + pts[:1]):
+            if (y1 <= y < y2) or (y2 <= y < y1):
+                nodes.append(x1 + (y - y1) / (y2 - y1) * (x2 - x1))
+        nodes.sort()
+        for a, b in zip(nodes[::2], nodes[1::2]):
+            for x in range(int(a), int(b) + 1):
+                if clip and not clip(x / S, y / S):
+                    continue
+                put(x, y, col)
 
 
-def draw():
-    # cafe wall, soft two-tone
-    for y in range(H):
-        rect(0, y, W, y + 1, WALL if y < 640 else WALL2)
-    # arched morning window, top right
-    rect(716, 150, 952, 470, (255, 214, 140))
-    ellipse(834, 150, 118, 90, (255, 214, 140))
-    circle(884, 216, 44, (255, 176, 66))
-    rect(826, 96, 842, 470, DARKB)
-    rect(716, 300, 952, 314, DARKB)
-    for (x0, y0, x1, y1) in [(716, 150, 730, 470), (938, 150, 952, 470),
-                             (716, 456, 952, 470)]:
-        rect(x0, y0, x1, y1, DARKB)
-    arc(834, 150, 118, 180, 360, 14, DARKB)
-    # hanging lamp, top left
-    line(150, 0, 150, 120, 8, DARKB)
-    poly([(84, 196), (216, 196), (178, 118), (122, 118)], TEALD)
-    circle(150, 210, 26, (255, 206, 110))
-    # shelf with cups, left
-    rect(56, 392, 300, 408, DARKB)
-    for i, c in enumerate((TEAL, ORANGE, (196, 84, 84))):
-        x = 84 + i * 76
-        rect(x, 348, x + 46, 392, c)
-        arc(x + 52, 370, 13, -80, 80, 7, c)
-    # counter
-    rect(0, 812, W, 848, DARKB)
-    rect(0, 848, W, H, (120, 76, 44))
-    for x in range(60, W, 170):
-        rect(x, 876, x + 110, 986, (104, 64, 36))
+def line(x1, y1, x2, y2, thick, col):
+    n = max(2, int(math.hypot(x2 - x1, y2 - y1) * 2))
+    for i in range(n + 1):
+        t = i / n
+        ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, thick, thick, col)
 
-    # ---- owl body ----
-    ellipse(392, 586, 196, 238, BROWN)
-    # ruffled ear tufts (zigzag)
-    poly([(238, 392), (206, 288), (262, 340), (252, 272), (316, 352),
-          (330, 392)], BROWN)
-    poly([(546, 392), (578, 288), (522, 340), (532, 272), (468, 352),
-          (454, 392)], BROWN)
-    ellipse(392, 452, 178, 168, BROWN)
-    # face discs
-    ellipse(322, 452, 84, 92, CREAM)
-    ellipse(462, 452, 84, 92, CREAM)
-    # open eye (left), big and earnest
-    circle(322, 458, 34, INK)
-    circle(334, 444, 11, (255, 255, 255))
-    # half-shut eye (right): lid covers the top, lash line sags
-    circle(462, 462, 32, INK)
-    ellipse(462, 436, 46, 34, BROWN)
-    arc(462, 452, 40, 15, 165, 9, DARKB)
-    circle(472, 470, 8, (255, 255, 255))
-    # sleepy brow over the open eye too
-    arc(322, 430, 48, 200, 320, 9, DARKB)
-    # beak + cheeks
-    poly([(368, 512), (416, 512), (392, 548)], ORANGE)
-    ellipse(262, 530, 34, 20, PINK)
-    ellipse(522, 530, 34, 20, PINK)
-    # chest scallops (ruffled feathers)
-    for row, yy in enumerate((588, 626, 664)):
-        for i in range(4):
-            arc(300 + i * 62 + (row % 2) * 28, yy, 26, 15, 165, 7, DARKB)
-    # apron: straps, bib, skirt, pocket
-    poly([(300, 612), (484, 612), (528, 824), (256, 824)], TEAL)
-    rect(318, 540, 344, 626, TEALD)
-    rect(440, 540, 466, 626, TEALD)
-    rect(348, 706, 436, 782, TEALD)
-    rect(348, 706, 436, 724, CREAM)
-    circle(392, 662, 15, CREAM)          # apron badge
-    circle(392, 662, 7, ORANGE)
-    # left wing resting on the counter, feather arcs showing
-    ellipse(216, 680, 52, 118, DARKB)
-    ellipse(216, 680, 36, 100, BROWN)
-    for yy in (640, 692, 744):
-        arc(216, yy - 30, 30, 25, 155, 7, DARKB)
 
-    # ---- pouring wing + steel pitcher ----
-    poly([(520, 620), (648, 520), (688, 566), (566, 690)], BROWN)
-    poly([(520, 620), (648, 520), (664, 544), (548, 660)], DARKB)
-    # pitcher body, tilted toward the mug
-    poly([(622, 452), (742, 492), (706, 616), (600, 576)], STEEL)
-    poly([(622, 452), (742, 492), (730, 528), (612, 488)], STEELD)
-    ellipse(682, 472, 64, 20, CREAM)     # milk surface in pitcher
-    arc(606, 512, 34, 90, 270, 12, STEELD)   # handle
-    poly([(736, 486), (796, 514), (740, 544)], STEELD)  # spout
-    # milk stream arcing into the mug, thick and unmistakable
-    for s in range(101):
-        t = s / 100
-        x = 792 + 26 * t - 52 * t * t
-        y = 520 + 148 * t
-        circle(round(x), round(y), 9, (255, 252, 244))
+def curve(points, thick, col):
+    """Quadratic-bezier chain through control points (p0, c, p1, c, p2...)."""
+    for i in range(0, len(points) - 2, 2):
+        (x0, y0), (cx, cy), (x1, y1) = points[i:i + 3]
+        for j in range(121):
+            t = j / 120
+            x = (1 - t) ** 2 * x0 + 2 * (1 - t) * t * cx + t * t * x1
+            y = (1 - t) ** 2 * y0 + 2 * (1 - t) * t * cy + t * t * y1
+            ellipse(x, y, thick, thick, col)
 
-    # ---- big ceramic mug, foreground right ----
-    # handle first so the body overlaps its roots
-    arc(930, 756, 62, -75, 75, 30, TEALD)
-    # body with a slight taper
-    for y in range(664, 872):
-        half = 148 - (y - 664) // 9
-        rect(776 - half, y, 776 + half, y + 1, TEAL)
-    ellipse(776, 872, 126, 26, TEALD)
-    # coffee surface
-    ellipse(776, 664, 150, 48, CREAM)
-    ellipse(776, 664, 138, 41, COFFEE)
-    # hilariously crooked heart: big, rotated, one lobe far bigger
-    tilt = math.radians(-24)
-    for y in range(606, 724):
-        for x in range(620, 934):
-            if ((x - 776) / 138) ** 2 + ((y - 664) / 41) ** 2 > 1:
-                continue
-            dx, dy = x - 766, (y - 662) * 2.6
-            rx = dx * math.cos(tilt) - dy * math.sin(tilt)
-            ry = dx * math.sin(tilt) + dy * math.cos(tilt)
-            hx = rx / (72 if rx < 0 else 46)   # left lobe swollen
-            hy = -ry / 64 + 0.32
-            if (hx * hx + hy * hy - 1) ** 3 - hx * hx * hy ** 3 <= 0:
-                put(x, y, CREAM)
-    # saucer + one steam curl, clear of the milk stream
-    ellipse(776, 892, 196, 30, CREAM)
-    ellipse(776, 888, 196, 28, (238, 220, 196))
-    for s in range(81):
-        t = s / 80
-        x = 884 + 18 * math.sin(2.1 + t * 5.2)
-        y = 606 - 104 * t
-        circle(round(x), round(y), 6, (255, 255, 255))
+
+def heart(cx, cy, size, rot_deg, col, clip=None, squash=0.62):
+    """Lopsided foam heart: left lobe swollen, right lobe shy, tip bent."""
+    rot = math.radians(rot_deg)
+    pts = []
+    for i in range(160):
+        t = 2 * math.pi * i / 160
+        x = 16 * math.sin(t) ** 3
+        y = (13 * math.cos(t) - 5 * math.cos(2 * t)
+             - 2 * math.cos(3 * t) - math.cos(4 * t))
+        if x < 0:
+            x *= 1.30            # the over-achieving lobe
+            y *= 1.10
+        else:
+            x *= 0.78            # the lobe that gave up
+        if y < -6:
+            x += (-y - 6) * 0.42  # tip bends sideways, defeated
+        x, y = x * size / 16, -y * size / 16 * squash
+        pts.append((cx + x * math.cos(rot) - y * math.sin(rot),
+                    cy + x * math.sin(rot) + y * math.cos(rot)))
+    poly(pts, col, clip=clip)
+    return pts
+
+
+def scene():
+    # ---- room -------------------------------------------------------------
+    rect(0, 0, 1024, 1024, WALL)
+    for x in range(0, 1024, 128):                     # soft wall panels
+        rect(x, 0, x + 3, 800, WALL_D)
+    # arched morning window, upper left
+    ellipse(185, 215, 128, 150, WOOD_D)
+    ellipse(185, 215, 112, 134, SKY)
+    rect(73, 215, 297, 360, SKY)
+    ellipse(185, 215, 112, 134, SKY)
+    ellipse(140, 165, 44, 44, SUN)
+    ellipse(225, 250, 62, 24, CREAM)
+    ellipse(150, 292, 74, 26, CREAM)
+    rect(180, 84, 190, 352, WOOD_D)
+    rect(76, 208, 294, 218, WOOD_D)
+    rect(60, 350, 310, 368, WOOD)
+    # shelf with cups, upper right (kept quiet)
+    rect(700, 150, 980, 164, WOOD)
+    for cx, col in ((745, TEAL_L), (825, C("e08a5a")), (905, TEAL)):
+        rect(cx - 26, 104, cx + 26, 150, col)
+        ring(cx + 32, 127, 13, 15, 5, col, -80, 80)
+    # hanging lamp
+    line(560, 0, 560, 92, 4, INK)
+    poly([(505, 150), (615, 150), (578, 92), (542, 92)], C("e08a5a"))
+    ellipse(560, 156, 30, 12, SUN)
+
+    # ---- counter ----------------------------------------------------------
+    rect(0, 796, 1024, 1024, WOOD)
+    rect(0, 796, 1024, 824, WOOD_D)
+    for y in (880, 950):
+        rect(0, y, 1024, y + 4, WOOD_D)
+    ellipse(720, 952, 250, 30, C("864e2b"))           # mug shadow
+    ellipse(300, 952, 190, 26, C("864e2b"))           # book-stack shadow
+
+    # ---- the giant mug (foreground punchline) -----------------------------
+    # handle first, behind body
+    ring(936, 720, 74, 108, 26, TEAL_D, -95, 95)
+    ring(936, 720, 74, 108, 17, TEAL, -95, 95)
+    # body: tapered ceramic
+    poly([(512, 560), (928, 560), (884, 940), (556, 940)], TEAL)
+    poly([(512, 560), (600, 560), (596, 940), (556, 940)], TEAL_L)
+    poly([(830, 560), (928, 560), (884, 940), (820, 940)], TEAL_D)
+    ellipse(720, 940, 164, 26, TEAL_D)
+    # rim + coffee surface, tall enough for the heart to show its lobes
+    ellipse(720, 558, 212, 84, TEAL_D)
+    ellipse(720, 554, 196, 74, COFFEE)
+    ellipse(720, 554, 180, 66, COFFEE_L)
+
+    def in_coffee(x, y):
+        return ((x - 720) / 190) ** 2 + ((y - 554) / 70) ** 2 <= 1.0
+
+    # THE crooked heart: tilted toward the viewer, ringed by coffee so
+    # its lopsided silhouette (swollen lobe, shy lobe, bent tip) reads
+    heart(716, 548, 98, -20, FOAM, clip=in_coffee, squash=0.80)
+    # carve the notch between the lobes so the heart reads instantly
+    ellipse(694, 496, 17, 11, COFFEE_L, clip=in_coffee)
+    # stray foam blob that escaped toward the rim
+    ellipse(562, 588, 24, 9, FOAM, clip=in_coffee)
+    ellipse(874, 528, 16, 7, FOAM, clip=in_coffee)
+    # one steam curl, clear of the pour
+    curve([(812, 458), (848, 410), (814, 362), (780, 318), (806, 278)],
+          6, C("ffffff"))
+
+    # ---- book stack the tiny owl stands on --------------------------------
+    rect(168, 884, 438, 940, C("b5523c"))
+    rect(182, 896, 424, 928, CREAM)
+    rect(196, 828, 420, 884, TEAL_D)
+    rect(210, 840, 406, 872, CREAM)
+    line(300, 828, 300, 884, 4, TEAL)
+
+    # ---- tiny owl ----------------------------------------------------------
+    # feet gripping the top book
+    for fx in (262, 344):
+        ellipse(fx, 826, 30, 13, C("e8a33d"))
+        for toe in (-16, 0, 16):
+            line(fx + toe, 820, fx + toe * 1.5, 838, 5, C("e8a33d"))
+    # ruffled body: zigzag-feathered silhouette
+    body = []
+    for i in range(64):
+        a = 2 * math.pi * i / 64
+        ruffle = 8 if i % 2 else -3
+        body.append((303 + (138 + ruffle) * math.cos(a),
+                     612 + (196 + ruffle) * math.sin(a)))
+    poly(body, BROWN)
+    ellipse(303, 640, 104, 158, BELLY)
+    # ear tufts, one flopped over with sleep
+    poly([(210, 448), (186, 372), (262, 418)], BROWN_D)
+    poly([(396, 442), (452, 402), (432, 472), (388, 484)], BROWN_D)
+    # face disc, ringed by brown head feathers
+    ellipse(303, 512, 112, 100, BELLY)
+    # blush
+    ellipse(216, 566, 30, 17, PINK)
+    ellipse(392, 566, 30, 17, PINK)
+    # wide eye (watching the pour, alarmed) + half-shut eye (asleep)
+    ellipse(362, 512, 40, 46, CREAM)
+    ellipse(374, 520, 19, 23, INK)
+    ellipse(380, 510, 7, 8, CREAM)
+    ellipse(244, 512, 40, 46, CREAM)
+    ellipse(252, 524, 17, 20, INK)
+    ellipse(257, 516, 6, 7, CREAM)
+    # drooping eyelid over the left eye: a soft rounded lid sagging
+    # past halfway, lash line curving under the half-shut eye
+    lid = [(244 + 43 * math.cos(math.radians(a)),
+            512 + 47 * math.sin(math.radians(a)))
+           for a in range(180, 361, 10)]
+    lid += [(287, 512), (244, 530), (201, 512)]
+    poly(lid, C("ecc9a0"))
+    curve([(203, 512), (244, 532), (287, 510)], 4, BROWN_D)
+    curve([(322, 462), (364, 448), (404, 466)], 6, BROWN_D)
+    # small beak, open in concentration
+    poly([(288, 548), (322, 548), (305, 578)], C("e8a33d"))
+    poly([(296, 560), (314, 560), (305, 578)], C("c47b24"))
+    # sleepy Zs drifting up from the flopped tuft, each its own glyph
+    for (zx, zy, zs) in ((448, 352, 13), (492, 296, 17), (544, 230, 22)):
+        line(zx - zs, zy - zs, zx + zs, zy - zs, 5, TEAL_D)
+        line(zx + zs, zy - zs, zx - zs, zy + zs, 5, TEAL_D)
+        line(zx - zs, zy + zs, zx + zs, zy + zs, 5, TEAL_D)
+
+    # ---- apron -------------------------------------------------------------
+    poly([(222, 626), (384, 626), (404, 800), (202, 800)], TEAL)
+    poly([(222, 626), (384, 626), (390, 676), (216, 676)], TEAL_L)
+    rect(258, 716, 348, 786, TEAL_D)                  # pocket
+    rect(258, 716, 348, 730, TEAL_L)
+    heart(303, 752, 26, 0, FOAM, squash=0.95)         # neat pocket heart
+    line(240, 630, 262, 592, 6, TEAL_D)               # neck straps
+    line(366, 630, 344, 592, 6, TEAL_D)
+    # bow at the back side
+    poly([(206, 700), (150, 668), (156, 726)], TEAL_D)
+    poly([(206, 700), (158, 742), (196, 752)], TEAL_D)
+    ellipse(206, 706, 14, 14, TEAL_L)
+
+    # ---- pouring wing + steel pitcher --------------------------------------
+    # left wing pressed to her side, trembling with effort
+    poly([(208, 632), (152, 720), (176, 798), (234, 706)], BROWN_D)
+    for i in range(3):
+        curve([(150 + i * 6, 742 + i * 14), (186, 762 + i * 12),
+               (214, 748 + i * 10)], 4, BROWN)
+    # right wing stretched out, holding the pitcher high
+    poly([(392, 620), (520, 520), (556, 566), (428, 688)], BROWN_D)
+    for i in range(3):
+        curve([(440 + i * 26, 640 - i * 26), (492 + i * 22, 596 - i * 24),
+               (532 + i * 8, 574 - i * 18)], 4, BROWN)
+    # pitcher, tilted hard toward the mug
+    poly([(512, 452), (640, 408), (668, 512), (548, 566)], STEEL)
+    poly([(512, 452), (560, 438), (584, 548), (548, 566)], C("e2eaed"))
+    poly([(512, 452), (640, 408), (648, 440), (524, 484)], STEEL_D)
+    ellipse(576, 430, 66, 20, STEEL_D)                # open top
+    ellipse(576, 428, 54, 15, FOAM)                   # milk inside
+    poly([(640, 408), (704, 440), (646, 472)], STEEL_D)  # spout
+    poly([(640, 414), (692, 440), (646, 464)], STEEL)
+    ring(516, 500, 34, 44, 10, STEEL_D, 60, 300)      # handle
+    # wing-tip feathers gripping the handle
+    ellipse(528, 548, 26, 20, BROWN_D)
+    # the milk stream: thick, earnest, landing on the heart's swollen lobe
+    curve([(694, 442), (678, 492), (664, 528)], 9, FOAM)
+    curve([(694, 442), (678, 492), (664, 528)], 4, C("ffffff"))
+    ellipse(662, 534, 20, 8, FOAM)
+    # coffee beans scattered on the counter by the mug
+    for (bx, by) in ((470, 916), (508, 944), (936, 928)):
+        ellipse(bx, by, 17, 11, COFFEE)
+        curve([(bx - 12, by - 6), (bx, by + 2), (bx + 12, by - 6)],
+              3, COFFEE_L)
+    # effort marks by the wing
+    for (mx, my) in ((470, 470), (438, 512), (492, 428)):
+        line(mx - 14, my, mx + 14, my - 10, 5, C("e08a5a"))
 
 
 def write_png(path):
-    raw = b"".join(b"\x00" + bytes(px[y * W * 3:(y + 1) * W * 3])
-                   for y in range(H))
+    raw = bytearray()
+    for y in range(1024):
+        raw.append(0)
+        for x in range(1024):
+            acc = [0, 0, 0]
+            for dy in range(S):
+                base = ((y * S + dy) * W + x * S) * 3
+                for dx in range(S):
+                    i = base + dx * 3
+                    acc[0] += px[i]
+                    acc[1] += px[i + 1]
+                    acc[2] += px[i + 2]
+            raw += bytes(v // (S * S) for v in acc)
 
     def chunk(tag, data):
-        body = tag + data
-        return (struct.pack(">I", len(data)) + body +
-                struct.pack(">I", binascii.crc32(body) & 0xFFFFFFFF))
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
     png = (b"\x89PNG\r\n\x1a\n"
-           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
-           + chunk(b"IDAT", zlib.compress(raw, 9))
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
            + chunk(b"IEND", b""))
-    assert len(png) <= 1024 * 1024, len(png)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(png)
-    print(f"wrote {path} {len(png)} bytes {W}x{H}")
+    return len(png)
 
 
 def main():
-    draw()
-    out = os.environ.get("ENTRY_OUT", "/output/entry.png")
-    write_png(out)
+    scene()
+    out = "/output/entry.png"
+    try:
+        os.makedirs("/output", exist_ok=True)
+    except OSError:
+        out = os.path.join(os.getcwd(), "entry.png")
+    size = write_png(out)
+    print(out, size)
 
 
 if __name__ == "__main__":
